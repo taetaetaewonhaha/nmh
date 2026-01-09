@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>3D Kart - UI Fix</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #87ceeb; font-family: 'Arial Black', sans-serif; }
+  #hud {
+    position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%);
+    color: #fff; text-align: center; width: 280px; /* 고정 너비로 겹침 방지 */
+    background: rgba(0, 0, 0, 0.8); padding: 20px; border-radius: 50px;
+    border: 3px solid #f1c40f; pointer-events: none;
+    box-shadow: 0 0 20px rgba(0,0,0,0.5);
+  }
+  #speed-val { 
+    font-size: 48px; display: block; line-height: 1; 
+    font-variant-numeric: tabular-nums; /* 숫자 간격 고정 */
+  }
+  #drift-label { font-size: 18px; color: #f1c40f; height: 22px; margin-top: 5px; }
+  #minimap {
+    position: absolute; top: 20px; left: 20px; width: 160px; height: 160px;
+    background: rgba(0, 0, 0, 0.5); border: 2px solid #f1c40f; border-radius: 10px;
+  }
+  #timer-box {
+    position: absolute; top: 20px; right: 20px; color: #fff;
+    text-align: right; background: rgba(0, 0, 0, 0.6); padding: 15px; border-radius: 10px; font-size: 20px;
+  }
+  #finish-msg {
+    display: none; position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%);
+    color: #f1c40f; font-size: 80px; text-shadow: 4px 4px #000; font-weight: bold; z-index: 10;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<canvas id="minimap"></canvas>
+<div id="finish-msg">FINISH!<br><span id="final-record" style="font-size: 40px;"></span></div>
+<div id="hud">
+    <span id="speed-val">0</span>
+    <div id="drift-label"></div>
+</div>
+<div id="timer-box">
+    <div style="color: #f1c40f; font-size: 14px;">1 LAP CHALLENGE</div>
+    <div>TIME: <span id="current-time">0.00</span>s</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+/* ===================== 1. 기초 설정 ===================== */
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 3000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(100, 200, 100); scene.add(sun);
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(10000, 10000), new THREE.MeshStandardMaterial({ color: 0x1e8449 }));
+ground.rotation.x = -Math.PI / 2; scene.add(ground);
+
+const trackPoints = [
+  new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, 150), new THREE.Vector3(100, 0, 250),
+  new THREE.Vector3(300, 0, 250), new THREE.Vector3(450, 0, 100), new THREE.Vector3(350, 0, -50),
+  new THREE.Vector3(500, 0, -200), new THREE.Vector3(200, 0, -350), new THREE.Vector3(-100, 0, -400),
+  new THREE.Vector3(-400, 0, -200), new THREE.Vector3(-300, 0, 0), new THREE.Vector3(-500, 0, 200),
+  new THREE.Vector3(-250, 0, 350), new THREE.Vector3(-100, 0, 150), new THREE.Vector3(0, 0, 0)
+];
+const curve = new THREE.CatmullRomCurve3(trackPoints, true);
+const track = new THREE.Mesh(new THREE.TubeGeometry(curve, 1000, 8, 12, true), new THREE.MeshStandardMaterial({ color: 0x2c3e50 }));
+track.scale.y = 0.01; track.position.y = 0.05; scene.add(track);
+
+function createFlag(x, z) {
+    const group = new THREE.Group();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 10), new THREE.MeshStandardMaterial({ color: 0x888888 }));
+    pole.position.y = 5; group.add(pole);
+    const cloth = new THREE.Mesh(new THREE.PlaneGeometry(4, 2.5), new THREE.MeshStandardMaterial({ color: 0xff0000, side: THREE.DoubleSide }));
+    cloth.position.set(2, 8.5, 0); group.add(cloth);
+    group.position.set(x, 0, z); scene.add(group);
+}
+createFlag(-13, 0); createFlag(13, 0);
+
+/* ===================== 2. 물리 및 카트 설정 ===================== */
+const kart = new THREE.Group();
+const body = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.7, 3.5), new THREE.MeshStandardMaterial({ color: 0xc0392b }));
+body.position.y = 0.5; kart.add(body); scene.add(kart);
+
+let moveVec = new THREE.Vector3(), rotation = 0, angularVel = 0, forwardVel = 0, isDrifting = false;
+let startTime = null, isFinished = false, hasStarted = false, offroadTimer = 0; 
+
+const ACCEL = 0.003, FRICTION = 0.993, OFFROAD_MIN = 0.09; 
+const DRIFT_DRAG = 0.975, INERTIA_BOOST = 1.006;
+const STEER_POWER = 0.0007, DRIFT_STEER_POWER = 0.0042, ANGULAR_DAMPING = 0.96;
+
+const keys = {};
+window.onkeydown = (e) => {
+    keys[e.key] = true;
+    if(!startTime && (e.key === "ArrowUp")) { startTime = Date.now(); hasStarted = true; }
+};
+window.onkeyup = (e) => keys[e.key] = false;
+
+/* ===================== 3. 메인 루프 ===================== */
+function animate() {
+    requestAnimationFrame(animate);
+    if (isFinished) { renderer.render(scene, camera); return; }
+
+    const raycaster = new THREE.Raycaster();
+    raycaster.set(kart.position.clone().add(new THREE.Vector3(0, 5, 0)), new THREE.Vector3(0, -1, 0));
+    const onTrack = raycaster.intersectObject(track).length > 0;
+
+    if (keys["ArrowUp"]) forwardVel += ACCEL;
+    if (keys["ArrowDown"]) forwardVel -= ACCEL * 1.2;
+
+    // 오프로드 물리 (버그 수정판)
+    if (onTrack) {
+        forwardVel *= FRICTION;
+        offroadTimer = 0; 
+    } else {
+        offroadTimer += 0.01;
+        const progressiveDrag = Math.max(0.92, 0.985 - (offroadTimer * 0.04));
+        if (keys["ArrowUp"]) {
+            if (forwardVel > (OFFROAD_MIN + 0.005)) forwardVel *= progressiveDrag;
+            else forwardVel = OFFROAD_MIN; // 하드 고정
+        } else {
+            forwardVel *= progressiveDrag;
+            if (forwardVel < 0.001) forwardVel = 0;
+        }
+    }
+
+    const shiftPressed = keys["Shift"] && Math.abs(forwardVel) > 0.12;
+    if (shiftPressed && (keys["ArrowLeft"] || keys["ArrowRight"])) isDrifting = true;
+    if (Math.abs(angularVel) < 0.0015) isDrifting = false;
+    if (isDrifting) forwardVel *= (shiftPressed ? DRIFT_DRAG : INERTIA_BOOST);
+
+    let steerInput = (keys["ArrowLeft"] ? 1 : 0) + (keys["ArrowRight"] ? -1 : 0);
+    angularVel += steerInput * (isDrifting ? DRIFT_STEER_POWER : STEER_POWER) * Math.max(0.05, forwardVel);
+    angularVel *= ANGULAR_DAMPING;
+    rotation += angularVel;
+    kart.rotation.y = rotation;
+
+    const targetDir = new THREE.Vector3(0, 0, 1).applyAxisAngle(new THREE.Vector3(0,1,0), rotation);
+    moveVec.lerp(targetDir.multiplyScalar(forwardVel), isDrifting ? 0.015 : 0.15);
+    const oldZ = kart.position.z;
+    kart.position.add(moveVec);
+
+    // 완주 체크
+    if (hasStarted && kart.position.z > 50) hasStarted = "AWAY";
+    if (hasStarted === "AWAY" && oldZ > 0 && kart.position.z <= 0 && Math.abs(kart.position.x) < 30) {
+        isFinished = true;
+        document.getElementById("finish-msg").style.display = "block";
+        document.getElementById("final-record").innerText = "Your Time: " + ((Date.now() - startTime) / 1000).toFixed(2) + "s";
+    }
+
+    camera.position.lerp(new THREE.Vector3(0, 8, -22).applyAxisAngle(new THREE.Vector3(0,1,0), rotation).add(kart.position), 0.12);
+    camera.lookAt(kart.position);
+
+    // UI 갱신 (이너 텍스트 교체로 겹침 방지)
+    const displaySpeed = Math.floor(Math.abs(forwardVel) * 1000);
+    const speedEl = document.getElementById("speed-val");
+    if (speedEl.innerText !== displaySpeed.toString()) {
+        speedEl.innerText = displaySpeed; // 값이 바뀔 때만 갱신
+    }
+
+    document.getElementById("drift-label").innerText = isDrifting ? (shiftPressed ? "DRIFTING" : "BOOST!") : "";
+    if (startTime && !isFinished) {
+        document.getElementById("current-time").innerText = ((Date.now() - startTime) / 1000).toFixed(2);
+    }
+
+    const mapCtx = document.getElementById('minimap').getContext('2d');
+    mapCtx.clearRect(0, 0, 160, 160);
+    const scale = 0.15;
+    mapCtx.beginPath(); mapCtx.strokeStyle = "#f1c40f"; mapCtx.lineWidth = 2;
+    curve.getPoints(100).forEach((p, i) => {
+        const tx = 80 + p.x * scale, ty = 80 + p.z * scale;
+        if (i === 0) mapCtx.moveTo(tx, ty); else mapCtx.lineTo(tx, ty);
+    });
+    mapCtx.stroke();
+    mapCtx.fillStyle = "#ff0000"; mapCtx.beginPath();
+    mapCtx.arc(80 + kart.position.x * scale, 80 + kart.position.z * scale, 4, 0, Math.PI*2); mapCtx.fill();
+
+    renderer.render(scene, camera);
+}
+
+animate();
+window.onresize = () => {
+    camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+};
+</script>
+</body>
+</html>
